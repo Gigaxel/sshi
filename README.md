@@ -28,3 +28,14 @@ go build -o sshi .
 - `j` / `k` or Up / Down: move selection
 - Enter: select
 - `q`: quit
+- `/`: start filtering
+
+While filtering, typed characters extend the filter (case-insensitive fuzzy
+match over the visible labels):
+
+- Up / Down or Ctrl-P / Ctrl-N: move selection
+- Enter: select the highlighted entry
+- Backspace: delete the last character, or leave filtering when empty
+- Tab: keep the filter and go back to `j` / `k` navigation
+- Ctrl-U: clear the filter and leave filtering
+- Ctrl-C: quit

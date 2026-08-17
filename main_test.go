@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -156,5 +157,66 @@ func mustWrite(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFilterItems(t *testing.T) {
+	items := []string{"prod-web-1", "prod-db", "staging-web", "Backup Box"}
+
+	tests := []struct {
+		query string
+		want  []int
+	}{
+		{query: "", want: []int{0, 1, 2, 3}},
+		{query: "prod", want: []int{0, 1}},
+		{query: "pw", want: []int{0}},
+		{query: "WEB", want: []int{0, 2}},
+		{query: "bb", want: []int{3}},
+		{query: "zz", want: []int{}},
+	}
+
+	for _, test := range tests {
+		got := filterItems(items, test.query)
+		if !reflect.DeepEqual(got, test.want) {
+			t.Errorf("filterItems(%q) = %v, want %v", test.query, got, test.want)
+		}
+	}
+}
+
+func TestReadMenuInput(t *testing.T) {
+	tests := []struct {
+		input     string
+		filtering bool
+		want      menuInput
+	}{
+		{input: "\x1b[A", want: menuInput{key: menuKeyUp}},
+		{input: "\x1b[B", want: menuInput{key: menuKeyDown}},
+		{input: "\x10", want: menuInput{key: menuKeyUp}},
+		{input: "\x0e", want: menuInput{key: menuKeyDown}},
+		{input: "\r", want: menuInput{key: menuKeyEnter}},
+		{input: "\x03", want: menuInput{key: menuKeyQuit}},
+		{input: "j", want: menuInput{key: menuKeyDown}},
+		{input: "k", want: menuInput{key: menuKeyUp}},
+		{input: "q", want: menuInput{key: menuKeyQuit}},
+		{input: "/", want: menuInput{key: menuKeyFilter}},
+		{input: "x", want: menuInput{}},
+		{input: "j", filtering: true, want: menuInput{key: menuKeyInsert, ch: 'j'}},
+		{input: "q", filtering: true, want: menuInput{key: menuKeyInsert, ch: 'q'}},
+		{input: "/", filtering: true, want: menuInput{key: menuKeyInsert, ch: '/'}},
+		{input: "ü", filtering: true, want: menuInput{key: menuKeyInsert, ch: 'ü'}},
+		{input: "\x1b[B", filtering: true, want: menuInput{key: menuKeyDown}},
+		{input: "\x7f", filtering: true, want: menuInput{key: menuKeyBackspace}},
+		{input: "\x15", filtering: true, want: menuInput{key: menuKeyClear}},
+		{input: "\t", filtering: true, want: menuInput{key: menuKeyLeaveFilter}},
+	}
+
+	for _, test := range tests {
+		got, err := readMenuInput(strings.NewReader(test.input), test.filtering)
+		if err != nil {
+			t.Fatalf("readMenuInput(%q, %v): %v", test.input, test.filtering, err)
+		}
+		if got != test.want {
+			t.Errorf("readMenuInput(%q, %v) = %+v, want %+v", test.input, test.filtering, got, test.want)
+		}
 	}
 }

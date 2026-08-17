@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type HostEntry struct {
@@ -493,31 +494,100 @@ func selectMenu(title string, items []string) (int, error) {
 	}
 	defer restore()
 
+	query := ""
+	matches := filterItems(items, query)
 	selected := 0
+	filtering := false
 	for {
-		renderMenu(os.Stdout, title, items, selected)
-		key, err := readMenuKey(os.Stdin)
+		renderMenu(os.Stdout, title, items, matches, selected, query, filtering)
+		input, err := readMenuInput(os.Stdin, filtering)
 		if err != nil {
 			return -1, err
 		}
 
-		switch key {
+		switch input.key {
 		case menuKeyUp:
+			if len(matches) == 0 {
+				continue
+			}
 			selected--
 			if selected < 0 {
-				selected = len(items) - 1
+				selected = len(matches) - 1
 			}
 		case menuKeyDown:
+			if len(matches) == 0 {
+				continue
+			}
 			selected++
-			if selected >= len(items) {
+			if selected >= len(matches) {
 				selected = 0
 			}
 		case menuKeyEnter:
-			return selected, nil
+			if len(matches) == 0 {
+				continue
+			}
+			return matches[selected], nil
 		case menuKeyQuit:
 			return -1, errors.New("cancelled")
+		case menuKeyFilter:
+			filtering = true
+		case menuKeyLeaveFilter:
+			filtering = false
+		case menuKeyInsert:
+			query += string(input.ch)
+			matches = filterItems(items, query)
+			selected = 0
+		case menuKeyBackspace:
+			if query == "" {
+				filtering = false
+				continue
+			}
+			runes := []rune(query)
+			query = string(runes[:len(runes)-1])
+			matches = filterItems(items, query)
+			selected = 0
+		case menuKeyClear:
+			filtering = false
+			if query == "" {
+				continue
+			}
+			query = ""
+			matches = filterItems(items, query)
+			selected = 0
 		}
 	}
+}
+
+func filterItems(items []string, query string) []int {
+	matches := make([]int, 0, len(items))
+	for i, item := range items {
+		if matchesQuery(item, query) {
+			matches = append(matches, i)
+		}
+	}
+	return matches
+}
+
+func matchesQuery(item, query string) bool {
+	if query == "" {
+		return true
+	}
+
+	item = strings.ToLower(item)
+	remaining := strings.ToLower(query)
+	for _, r := range item {
+		next, size := utf8.DecodeRuneInString(remaining)
+		if next == utf8.RuneError && size <= 1 {
+			break
+		}
+		if r == next {
+			remaining = remaining[size:]
+			if remaining == "" {
+				return true
+			}
+		}
+	}
+	return remaining == ""
 }
 
 type menuKey int
@@ -528,7 +598,17 @@ const (
 	menuKeyDown
 	menuKeyEnter
 	menuKeyQuit
+	menuKeyFilter
+	menuKeyLeaveFilter
+	menuKeyInsert
+	menuKeyBackspace
+	menuKeyClear
 )
+
+type menuInput struct {
+	key menuKey
+	ch  rune
+}
 
 func enableRawMode() (func(), error) {
 	stateCmd := exec.Command("stty", "-g")
@@ -557,74 +637,175 @@ func enableRawMode() (func(), error) {
 	}, nil
 }
 
-func renderMenu(w io.Writer, title string, items []string, selected int) {
+const menuViewport = 15
+
+func renderMenu(w io.Writer, title string, items []string, matches []int, selected int, query string, filtering bool) {
 	fmt.Fprint(w, "\x1b[?25l\x1b[H\x1b[2J")
 	fmt.Fprintln(w, title)
+	switch {
+	case filtering:
+		fmt.Fprintf(w, "/%s\x1b[4m \x1b[0m\n", query)
+	case query != "":
+		fmt.Fprintf(w, "filter: %s\n", query)
+	default:
+		fmt.Fprintln(w)
+	}
 	fmt.Fprintln(w)
-	for i, item := range items {
-		if i == selected {
+
+	if len(matches) == 0 {
+		fmt.Fprintln(w, "  no matches")
+	}
+
+	start := 0
+	if len(matches) > menuViewport {
+		start = selected - menuViewport/2
+		if start < 0 {
+			start = 0
+		}
+		if start > len(matches)-menuViewport {
+			start = len(matches) - menuViewport
+		}
+	}
+	end := min(start+menuViewport, len(matches))
+
+	for position := start; position < end; position++ {
+		item := items[matches[position]]
+		if position == selected {
 			fmt.Fprintf(w, "\x1b[7m> %s\x1b[0m\n", item)
 			continue
 		}
 		fmt.Fprintf(w, "  %s\n", item)
 	}
+	if end < len(matches) || start > 0 {
+		fmt.Fprintf(w, "  ... %d of %d shown\n", end-start, len(matches))
+	}
+
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Use Up/Down or j/k, Enter to select, q to quit.")
+	if filtering {
+		fmt.Fprintln(w, "Typing filters, Up/Down to move, Enter to select, Tab to keep the filter and exit, Ctrl-U to clear.")
+		return
+	}
+	fmt.Fprintln(w, "Use Up/Down or j/k, / to filter, Enter to select, q to quit.")
 }
 
-func readMenuKey(r io.Reader) (menuKey, error) {
+func readMenuInput(r io.Reader, filtering bool) (menuInput, error) {
 	var first [1]byte
 	if _, err := io.ReadFull(r, first[:]); err != nil {
-		return menuKeyUnknown, err
+		return menuInput{}, err
 	}
 
 	switch first[0] {
-	case 3, 'q', 'Q':
-		return menuKeyQuit, nil
+	case 3, 4:
+		return menuInput{key: menuKeyQuit}, nil
 	case '\r', '\n':
-		return menuKeyEnter, nil
-	case 'j', 'J', 's', 'S':
-		return menuKeyDown, nil
-	case 'k', 'K', 'w', 'W':
-		return menuKeyUp, nil
+		return menuInput{key: menuKeyEnter}, nil
+	case 8, 127:
+		return menuInput{key: menuKeyBackspace}, nil
+	case 21:
+		return menuInput{key: menuKeyClear}, nil
+	case 9:
+		return menuInput{key: menuKeyLeaveFilter}, nil
+	case 14:
+		return menuInput{key: menuKeyDown}, nil
+	case 16:
+		return menuInput{key: menuKeyUp}, nil
 	case 27:
 		var seq [2]byte
 		if _, err := io.ReadFull(r, seq[:]); err != nil {
-			return menuKeyUnknown, nil
+			return menuInput{}, nil
 		}
 		if seq[0] == '[' {
 			switch seq[1] {
 			case 'A':
-				return menuKeyUp, nil
+				return menuInput{key: menuKeyUp}, nil
 			case 'B':
-				return menuKeyDown, nil
+				return menuInput{key: menuKeyDown}, nil
 			}
+		}
+		return menuInput{}, nil
+	case '/':
+		if !filtering {
+			return menuInput{key: menuKeyFilter}, nil
 		}
 	}
 
-	return menuKeyUnknown, nil
+	if !filtering {
+		switch first[0] {
+		case 'q', 'Q':
+			return menuInput{key: menuKeyQuit}, nil
+		case 'j', 'J':
+			return menuInput{key: menuKeyDown}, nil
+		case 'k', 'K':
+			return menuInput{key: menuKeyUp}, nil
+		}
+		return menuInput{}, nil
+	}
+
+	ch, err := decodeRune(first[0], r)
+	if err != nil || !unicode.IsGraphic(ch) {
+		return menuInput{}, nil
+	}
+	return menuInput{key: menuKeyInsert, ch: ch}, nil
+}
+
+func decodeRune(first byte, r io.Reader) (rune, error) {
+	if first < utf8.RuneSelf {
+		return rune(first), nil
+	}
+
+	buf := make([]byte, 0, utf8.UTFMax)
+	buf = append(buf, first)
+	for !utf8.FullRune(buf) {
+		if len(buf) == utf8.UTFMax {
+			return 0, errors.New("invalid utf-8 input")
+		}
+		var next [1]byte
+		if _, err := io.ReadFull(r, next[:]); err != nil {
+			return 0, err
+		}
+		buf = append(buf, next[0])
+	}
+
+	ch, _ := utf8.DecodeRune(buf)
+	if ch == utf8.RuneError {
+		return 0, errors.New("invalid utf-8 input")
+	}
+	return ch, nil
 }
 
 func promptNumberedMenu(title string, items []string) (int, error) {
 	reader := bufio.NewReader(os.Stdin)
+	matches := filterItems(items, "")
 	for {
 		fmt.Println(title)
 		fmt.Println()
-		for i, item := range items {
-			fmt.Printf("  %d. %s\n", i+1, item)
+		for position, index := range matches {
+			fmt.Printf("  %d. %s\n", position+1, items[index])
 		}
-		fmt.Print("\nSelect: ")
+		if len(matches) == 0 {
+			fmt.Println("  no matches")
+		}
+		fmt.Print("\nSelect a number, or type text to filter: ")
 
 		line, err := reader.ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
 			return -1, err
 		}
-		choice, convErr := strconv.Atoi(strings.TrimSpace(line))
-		if convErr == nil && choice >= 1 && choice <= len(items) {
-			return choice - 1, nil
+
+		input := strings.TrimSpace(line)
+		choice, convErr := strconv.Atoi(input)
+		if convErr == nil && choice >= 1 && choice <= len(matches) {
+			return matches[choice-1], nil
 		}
 		if errors.Is(err, io.EOF) {
 			return -1, errors.New("no selection provided")
+		}
+		if convErr != nil && input != "" {
+			matches = filterItems(items, input)
+			if len(matches) == 1 {
+				return matches[0], nil
+			}
+			continue
 		}
 		fmt.Println("Invalid selection.")
 	}
